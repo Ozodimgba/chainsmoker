@@ -7,12 +7,14 @@ use std::{
 use chainsmoker::{
     Keypair, Shred,
     gossip::GossipNode,
+    plugins::leader_tracker::LeaderTracker,
     output::{OutputPlugin, PluginRunner},
     shred::ShredReceiver,
     types::Network,
 };
 
 // simple console plugin can be grpc/quinn but just console as example
+#[warn(dead_code)]
 struct ConsolePlugin;
 
 #[async_trait::async_trait]
@@ -43,9 +45,11 @@ impl OutputPlugin for ConsolePlugin {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    solana_logger::setup_with_default("chainsmoker=info,solana_gossip=warn,solana_metrics=error");
+    solana_logger::setup_with_default(
+        "chainsmoker=info,chainsmoker::shred=warn,solana_gossip=warn,solana_metrics=error",
+    );
 
-    let bind_address: IpAddr = "64.34.80.45".parse().unwrap();
+    let bind_address: IpAddr = "64.34.93.39".parse().unwrap();
 
     let identity_keypair = Arc::new(Keypair::new());
 
@@ -70,8 +74,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let receiver = shred_receiver.take_receiver();
     let _shred_handle = shred_receiver.start(); // Start receiving
 
+    let leader_tracker = LeaderTracker::new(
+        "https://api.mainnet-beta.solana.com",
+        432_000, // this should be somewhere in agave as a constant
+    );
+
     let mut plugin_runner = PluginRunner::new();
-    plugin_runner.add_plugin(Box::new(ConsolePlugin));
+    plugin_runner.add_plugin(Box::new(leader_tracker));
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async move {

@@ -9,8 +9,8 @@ solana-net-utils = { version = "3.0.0", features = ["agave-unstable-api"] }
 solana-sdk = "3.0.0"
 solana-streamer = "3.0.3"
 solana-ledger = { version = "3.0.0", features = ["agave-unstable-api"] }
-
-
+solana-client = "3.0.0"
+solana-rpc-client-api = "3.0.0"
 solana-logger = "3.0.0"
 log = "0.4"
 

@@ -999,10 +999,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "log",
+ "solana-client",
  "solana-gossip",
  "solana-ledger",
  "solana-logger",
  "solana-net-utils",
+ "solana-rpc-client-api",
  "solana-sdk",
  "solana-streamer",
  "tokio",
