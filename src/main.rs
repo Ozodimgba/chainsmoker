@@ -100,14 +100,13 @@ impl OutputPlugin for ConsolePlugin {
         Ok(())
     }
 
-    async fn handle_shred(&mut self, _shred: Arc<Shred>) -> Result<(), PluginError> {
-        // Per-shred printing is off so the [Snapshot] lines aren't buried.
-        // println!(
-        //     "[Plugin] Shred: Slot:{} Index:{} Type:{:?}",
-        //     shred.slot(),
-        //     shred.index(),
-        //     shred.shred_type()
-        // );
+    async fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
+        println!(
+            "[Plugin] Shred: Slot:{} Index:{} Type:{:?}",
+            shred.slot(),
+            shred.index(),
+            shred.shred_type()
+        );
         Ok(())
     }
 
