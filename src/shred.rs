@@ -15,18 +15,19 @@
 ! +--------+-----+-------------------+------------------+--------------------------------+
 
 *  ** Shred Variant Field **
-: The shred variant identifies the shred type (data, code) and authentication mechanism (legacy, Merkle).
-: The field is encoded as two 4-bit unsigned integers.
-: The high 4-bit field is at bit range 4:8, and the low 4-bit field is at bit range 0:4.
+: The shred variant identifies the shred type (data, code) and how it is authenticated.
+: The high 4 bits pick the type; the low 4 bits are the Merkle proof size.
+: Agave 4.x only accepts chained Merkle shreds. Legacy (0x5a, 0xa5) and unchained
+: Merkle (0x4_, 0x8_) shreds fail to parse and are counted as invalid.
 
-! +------------+------------+--------------+-------------------+
-! | High 4-bit | Low 4-bit  | Shred Type   | Authentication     |
-! +------------+------------+--------------+-------------------+
-! | 0x5        | 0xa        | Code         | Legacy             |
-! | 0xa        | 0x5        | Data         | Legacy             |
-! | 0x4        | Any        | Code         | Merkle             |
-! | 0x8        | Any        | Data         | Merkle             |
-! +------------+------------+--------------+-------------------+
+! +------------+------------+--------------+------------------------------+
+! | High 4-bit | Low 4-bit  | Shred Type   | Authentication               |
+! +------------+------------+--------------+------------------------------+
+! | 0x6        | proof size | Code         | Merkle, chained              |
+! | 0x7        | proof size | Code         | Merkle, chained, resigned    |
+! | 0x9        | proof size | Data         | Merkle, chained              |
+! | 0xb        | proof size | Data         | Merkle, chained, resigned    |
+! +------------+------------+--------------+------------------------------+
 
 *  ** Data Shred Header **
 ! +--------+-----+-------+----------------+--------------------------------+
@@ -50,99 +51,126 @@
 *  ** Shred Packet Size **
 : The maximum shred packet size is determined based on the IPv6 minimum link MTU.
 
-! Max size for shred packet is 1228 bytes (Legacy) or 1203 bytes (Merkle).
+! Max UDP packet is 1232 bytes. A code shred is 1228 bytes and a data shred 1203 bytes;
+! repair responses append a 4-byte nonce after the shred.
 */
 
-use crate::{stats::ReceiveStats, utils::parse_shred};
-use log::{debug, error, info};
-use solana_ledger::shred::Shred;
-use std::{net::UdpSocket, sync::Arc, thread, time::Duration};
-use std::sync::mpsc;
+use std::{
+    io,
+    net::UdpSocket,
+    sync::Arc,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
-pub struct ShredReceiver {
-    socket: Arc<UdpSocket>,
-    sender: mpsc::Sender<Shred>,
-    receiver: Option<mpsc::Receiver<Shred>>,
+use log::{error, info, trace};
+use solana_ledger::shred::Shred;
+use tokio::sync::mpsc::{Sender, error::TrySendError};
+
+/// Largest UDP payload a shred can arrive in.
+const MAX_PACKET_SIZE: usize = 1232;
+/// How often the receive loop logs its stats.
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Spawn a thread that reads shreds from `socket` and pushes them into `sender`.
+///
+/// `socket` must be in blocking mode (the default for `UdpSocket::bind`).
+/// A full channel drops the shred and counts it in the periodic stats log
+/// instead of blocking, so a slow consumer never stalls the socket.
+/// The thread exits when every receiver for `sender` is dropped.
+pub fn spawn_shred_receiver(
+    socket: UdpSocket,
+    sender: Sender<Arc<Shred>>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("chainsmokerShredRx".into())
+        .spawn(move || receive_loop(&socket, &sender))
 }
 
-impl ShredReceiver {
-    pub fn new(socket: Arc<UdpSocket>) -> Self {
-        let (sender, receiver) = mpsc::channel::<Shred>();
+/// Parse one packet into a shred. `None` when the packet is not a valid shred.
+pub fn parse_shred(packet: &[u8]) -> Option<Shred> {
+    Shred::new_from_serialized_shred(packet.to_vec()).ok()
+}
 
-        if let Err(e) = socket.set_nonblocking(false) {
-            error!("Failed to set socket blocking: {}", e);
+fn receive_loop(socket: &UdpSocket, sender: &Sender<Arc<Shred>>) {
+    info!("Starting shred receiver on {:?}", socket.local_addr());
+
+    let mut buffer = [0u8; MAX_PACKET_SIZE];
+    let mut stats = ReceiveStats::default();
+
+    loop {
+        let (len, from) = match socket.recv_from(&mut buffer) {
+            Ok(received) => received,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                error!("Receive error: {e}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        stats.received += 1;
+        stats.maybe_log();
+
+        let Some(shred) = parse_shred(&buffer[..len]) else {
+            stats.invalid += 1;
+            trace!("Non-shred packet: {len} bytes from {from}");
+            continue;
+        };
+        trace!(
+            "Shred slot:{} index:{} type:{:?} from {from}",
+            shred.slot(),
+            shred.index(),
+            shred.shred_type()
+        );
+
+        match sender.try_send(Arc::new(shred)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => stats.dropped += 1,
+            Err(TrySendError::Closed(_)) => {
+                info!("Shred channel closed, stopping receiver");
+                return;
+            }
         }
+    }
+}
 
+/// Counters for the shred receive loop. Owned by that one thread, so plain integers.
+struct ReceiveStats {
+    /// Packets read from the socket.
+    received: u64,
+    /// Packets that did not parse as a shred.
+    invalid: u64,
+    /// Shreds dropped because the consumer channel was full.
+    dropped: u64,
+    last_log: Instant,
+    last_received: u64,
+}
+
+impl Default for ReceiveStats {
+    fn default() -> Self {
         Self {
-            socket,
-            sender,
-            receiver: Some(receiver), 
+            received: 0,
+            invalid: 0,
+            dropped: 0,
+            last_log: Instant::now(),
+            last_received: 0,
         }
     }
+}
 
-    fn process_packet(data: &[u8], sender_addr: std::net::SocketAddr, count: u64) -> Option<Shred> {
-        match parse_shred(data) {
-            Ok(shred) => {
-                info!(
-                    "SHRED #{}: Slot:{} Index:{} Type:{:?} from {}",
-                    count,
-                    shred.slot(),
-                    shred.index(),
-                    shred.shred_type(),
-                    sender_addr
-                );
-
-                Some(shred)
-            }
-            Err(_) => {
-                debug!(
-                    "NON-SHRED #{}: {} bytes from {}",
-                    count,
-                    data.len(),
-                    sender_addr
-                );
-                None
-            }
+impl ReceiveStats {
+    fn maybe_log(&mut self) {
+        if self.last_log.elapsed() >= LOG_INTERVAL {
+            info!(
+                "Shred stats: {} received ({} in last {}s), {} invalid, {} dropped",
+                self.received,
+                self.received - self.last_received,
+                LOG_INTERVAL.as_secs(),
+                self.invalid,
+                self.dropped,
+            );
+            self.last_received = self.received;
+            self.last_log = Instant::now();
         }
-    }
-
-    pub fn start(&mut self) -> thread::JoinHandle<()> {
-        let socket = self.socket.clone();
-        let sender = self.sender.clone();
-
-        thread::spawn(move || {
-            info!("Starting shred receiver...");
-
-            let mut buffer = [0u8; 1232];
-            let mut stats = ReceiveStats::new();
-
-            loop {
-                match socket.recv_from(&mut buffer) {
-                    Ok((size, sender_addr)) => {
-                        stats.increment();
-
-                        if let Some(shred_data) =
-                            Self::process_packet(&buffer[..size], sender_addr, stats.count)
-                        {
-                            // CHANGED: Use std::sync::mpsc send() instead of tokio
-                            if sender.send(shred_data).is_err() {
-                                error!("Output channel closed, stopping receiver");
-                                break;
-                            }
-                        }
-
-                        stats.maybe_log();
-                    }
-                    Err(e) => {
-                        error!("Receive error: {}", e);
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
-        })
-    }
-
-    pub fn take_receiver(&mut self) -> mpsc::Receiver<Shred> {
-        self.receiver.take().expect("Receiver already taken")
     }
 }

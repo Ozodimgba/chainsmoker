@@ -25,7 +25,7 @@
 
 *  ** PluginRunner **
 : The PluginRunner manages multiple plugins and distributes shreds to all of them.
-: Each shred is sent to every registered plugin via the `handle_shred` method.
+: Each shred is parsed once and shared with every plugin as an `Arc<Shred>`.
 : If a plugin errors, it logs a warning but continues sending to other plugins.
 
 *  ** Usage Pattern **
@@ -42,18 +42,18 @@
 :
 : #[async_trait::async_trait]
 : impl OutputPlugin for MyPlugin {
-:     async fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+:     async fn start(&mut self) -> Result<(), PluginError> {
 :         // Setup your server/connection
 :         Ok(())
 :     }
 :
-:     async fn handle_shred(&mut self, shred: Shred) -> Result<(), Box<dyn std::error::Error>> {
+:     async fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
 :         // Process/forward the shred
 :         println!("Slot: {}", shred.slot());
 :         Ok(())
 :     }
 :
-:     async fn stop(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+:     async fn stop(&mut self) -> Result<(), PluginError> {
 :         // Cleanup
 :         Ok(())
 :     }
@@ -67,31 +67,29 @@
 
 use log::{info, warn};
 use solana_ledger::shred::Shred;
+use std::sync::Arc;
+
+pub type PluginError = Box<dyn std::error::Error + Send + Sync>;
 
 #[async_trait::async_trait]
 pub trait OutputPlugin: Send + Sync {
-    async fn start(&mut self) -> Result<(), Box<dyn std::error::Error>>;
-    async fn handle_shred(&mut self, shred: Shred) -> Result<(), Box<dyn std::error::Error>>;
-    async fn stop(&mut self) -> Result<(), Box<dyn std::error::Error>>;
+    async fn start(&mut self) -> Result<(), PluginError>;
+    async fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError>;
+    async fn stop(&mut self) -> Result<(), PluginError>;
     fn name(&self) -> &str;
 }
 
+#[derive(Default)]
 pub struct PluginRunner {
     plugins: Vec<Box<dyn OutputPlugin>>,
 }
 
 impl PluginRunner {
-    pub fn new() -> Self {
-        Self {
-            plugins: Vec::new(),
-        }
-    }
-
     pub fn add_plugin(&mut self, plugin: Box<dyn OutputPlugin>) {
         self.plugins.push(plugin);
     }
 
-    pub async fn start_all(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn start_all(&mut self) -> Result<(), PluginError> {
         for plugin in &mut self.plugins {
             plugin.start().await?;
             info!("Started {} plugin", plugin.name());
@@ -99,15 +97,15 @@ impl PluginRunner {
         Ok(())
     }
 
-    pub async fn handle_shred(&mut self, shred: Shred) {
+    pub async fn handle_shred(&mut self, shred: Arc<Shred>) {
         for plugin in &mut self.plugins {
-            if let Err(e) = plugin.handle_shred(shred.clone()).await {
+            if let Err(e) = plugin.handle_shred(Arc::clone(&shred)).await {
                 warn!("Plugin {} error: {}", plugin.name(), e);
             }
         }
     }
 
-    pub async fn stop_all(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn stop_all(&mut self) -> Result<(), PluginError> {
         for plugin in &mut self.plugins {
             plugin.stop().await?;
             info!("Stopped {} plugin", plugin.name());

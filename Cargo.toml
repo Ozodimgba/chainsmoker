@@ -5,16 +5,19 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
-solana-gossip = { version = "3.0.3", features = ["agave-unstable-api"]}
-solana-net-utils = { version = "3.0.0", features = ["agave-unstable-api"] }
-solana-sdk = "3.0.0"
-solana-streamer = "3.0.3"
-solana-ledger = { version = "3.0.0", features = ["agave-unstable-api"] }
-
-
-solana-logger = "3.0.0"
-log = "0.4"
-
-
-tokio = "1.47.1"
+agave-logger = { version = "4.4.2", features = ["agave-unstable-api"] }
 async-trait = "0.1.89"
+log = "0.4"
+solana-gossip = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-keypair = "4.0"
+solana-ledger = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-net-utils = { version = "4.4.2", features = ["agave-unstable-api"] }
+solana-signer = "4.0"
+thiserror = "2.0"
+tokio = { version = "1.47.1", features = ["rt-multi-thread", "sync"] }
+
+# Mirrors agave v4.4.2's workspace patches; solana-ledger 4.x does not build
+# against the crates.io rocksdb release.
+[patch.crates-io]
+librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
