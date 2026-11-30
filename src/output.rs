@@ -11,7 +11,7 @@
 ! | Method         | Purpose                                            |
 ! +----------------+----------------------------------------------------+
 ! | start()        | Initialize plugin (setup servers, open files, etc) |
-! | handle_shred() | Process each incoming shred                        |
+! | handle_shred() | Take each incoming shred; must not block           |
 ! | stop()         | Cleanup plugin resources                           |
 ! | name()         | Return plugin identifier for logging               |
 ! +----------------+----------------------------------------------------+
@@ -47,8 +47,8 @@
 :         Ok(())
 :     }
 :
-:     async fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
-:         // Process/forward the shred
+:     fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
+:         // Inspect the shred, or push it into your own channel to forward it
 :         println!("Slot: {}", shred.slot());
 :         Ok(())
 :     }
@@ -63,6 +63,9 @@
 
 *  ** Thread Safety **
 : Plugins must be Send + Sync as they may be called from async contexts.
+: `handle_shred` is a plain function called once per shred for every plugin in turn,
+: so it must return quickly. A plugin that does I/O should push the shred into its
+: own channel and do the sending on its own task or thread.
 */
 
 use log::{info, warn};
@@ -74,7 +77,8 @@ pub type PluginError = Box<dyn std::error::Error + Send + Sync>;
 #[async_trait::async_trait]
 pub trait OutputPlugin: Send + Sync {
     async fn start(&mut self) -> Result<(), PluginError>;
-    async fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError>;
+    /// Called once per shred. Must not block: see the module docs.
+    fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError>;
     async fn stop(&mut self) -> Result<(), PluginError>;
     fn name(&self) -> &str;
 }
@@ -97,9 +101,9 @@ impl PluginRunner {
         Ok(())
     }
 
-    pub async fn handle_shred(&mut self, shred: Arc<Shred>) {
+    pub fn handle_shred(&mut self, shred: Arc<Shred>) {
         for plugin in &mut self.plugins {
-            if let Err(e) = plugin.handle_shred(Arc::clone(&shred)).await {
+            if let Err(e) = plugin.handle_shred(Arc::clone(&shred)) {
                 warn!("Plugin {} error: {}", plugin.name(), e);
             }
         }

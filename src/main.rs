@@ -1,6 +1,7 @@
 use std::{
+    cmp::Reverse,
     net::{IpAddr, UdpSocket},
-    sync::Arc,
+    sync::{Arc, mpsc::RecvTimeoutError},
     time::Duration,
 };
 
@@ -10,6 +11,7 @@ use chainsmoker::{
     output::{OutputPlugin, PluginError, PluginRunner},
     shred::spawn_shred_receiver,
 };
+use solana_gossip::cluster_info::ClusterInfo;
 use tokio::sync::mpsc::Receiver;
 
 const GOSSIP_PORT: u16 = 8000;
@@ -18,6 +20,7 @@ const MIN_PEERS: usize = 100;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Shreds buffered between the receive thread and the plugins before new ones are dropped.
 const SHRED_CHANNEL_CAPACITY: usize = 16_384;
+const SNAPSHOT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 type MainError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -50,18 +53,17 @@ fn main() -> Result<(), MainError> {
     )?;
     gossip_node.wait_for_peers(MIN_PEERS, DISCOVERY_TIMEOUT)?;
 
+    let (stop_snapshot_log, snapshot_log_stopped) = std::sync::mpsc::channel::<()>();
     let cluster_info = Arc::clone(&gossip_node.cluster_info);
-    std::thread::spawn(move || {
+    let snapshot_thread = std::thread::spawn(move || {
         loop {
-            let mut peers = snapshot_peers(&cluster_info);
-            println!("[Snapshot] {} peers offer snapshots", peers.len());
-            // Newest incremental first; peers without one (None) sort last.
-            peers.sort_unstable_by_key(|&(_, _, incremental)| std::cmp::Reverse(incremental));
-            for (rpc_addr, full, incremental) in peers.iter().take(5) {
-                let incremental = incremental.map_or("-".to_string(), |slot| slot.to_string());
-                println!("[Snapshot]   {rpc_addr} full {full} incr {incremental}");
+            log_snapshot_peers(&cluster_info);
+            // Wakes every interval; ends as soon as the sender is dropped.
+            if snapshot_log_stopped.recv_timeout(SNAPSHOT_LOG_INTERVAL)
+                != Err(RecvTimeoutError::Timeout)
+            {
+                return;
             }
-            std::thread::sleep(Duration::from_secs(10));
         }
     });
 
@@ -70,10 +72,30 @@ fn main() -> Result<(), MainError> {
 
     tokio::runtime::Runtime::new()?.block_on(run_plugins(shred_rx))?;
 
+    drop(stop_snapshot_log);
+    snapshot_thread
+        .join()
+        .map_err(|_| "snapshot log thread panicked")?;
     gossip_node
         .shutdown()
         .map_err(|_| "gossip service thread panicked")?;
     Ok(())
+}
+
+fn log_snapshot_peers(cluster_info: &ClusterInfo) {
+    let mut peers = snapshot_peers(cluster_info);
+    println!("[Snapshot] {} peers offer snapshots", peers.len());
+    // Newest incremental first; peers without one sort last.
+    peers.sort_unstable_by_key(|peer| Reverse(peer.incremental_slot));
+    for peer in peers.iter().take(5) {
+        let incremental = peer
+            .incremental_slot
+            .map_or("-".to_string(), |slot| slot.to_string());
+        println!(
+            "[Snapshot]   {} full {} incr {incremental}",
+            peer.rpc, peer.full_slot
+        );
+    }
 }
 
 async fn run_plugins(mut shred_rx: Receiver<Arc<Shred>>) -> Result<(), MainError> {
@@ -82,7 +104,7 @@ async fn run_plugins(mut shred_rx: Receiver<Arc<Shred>>) -> Result<(), MainError
     plugin_runner.start_all().await?;
 
     while let Some(shred) = shred_rx.recv().await {
-        plugin_runner.handle_shred(shred).await;
+        plugin_runner.handle_shred(shred);
     }
 
     println!("Shred receiver stopped");
@@ -100,7 +122,7 @@ impl OutputPlugin for ConsolePlugin {
         Ok(())
     }
 
-    async fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
+    fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
         println!(
             "[Plugin] Shred: Slot:{} Index:{} Type:{:?}",
             shred.slot(),

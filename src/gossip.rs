@@ -160,16 +160,28 @@ pub fn fetch_shred_version(
     Err(ShredVersionError)
 }
 
-/// Peers that serve snapshots: (rpc address, full snapshot slot, newest incremental slot)
-pub fn snapshot_peers(cluster_info: &ClusterInfo) -> Vec<(SocketAddr, u64, Option<u64>)> {
+/// A gossip peer that serves snapshots over RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotPeer {
+    pub rpc: SocketAddr,
+    pub full_slot: u64,
+    /// Newest incremental snapshot slot, if the peer advertises any.
+    pub incremental_slot: Option<u64>,
+}
+
+/// Peers that advertise snapshots in gossip and have an RPC address.
+pub fn snapshot_peers(cluster_info: &ClusterInfo) -> Vec<SnapshotPeer> {
     cluster_info
         .rpc_peers()
         .into_iter()
         .filter_map(|peer| {
             let rpc = peer.rpc()?;
             let hashes = cluster_info.get_snapshot_hashes_for_node(peer.pubkey())?;
-            let newest_incremental = hashes.incremental.iter().map(|(slot, _)| *slot).max();
-            Some((rpc, hashes.full.0, newest_incremental))
+            Some(SnapshotPeer {
+                rpc,
+                full_slot: hashes.full.0,
+                incremental_slot: hashes.incremental.iter().map(|(slot, _)| *slot).max(),
+            })
         })
         .collect()
 }
