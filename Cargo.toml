@@ -2,6 +2,7 @@
 name = "chainsmoker"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 
 [dependencies]
 solana-gossip = { version = "3.0.3", features = ["agave-unstable-api"]}
