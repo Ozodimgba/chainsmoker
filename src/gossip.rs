@@ -160,6 +160,20 @@ pub fn fetch_shred_version(
     Err(ShredVersionError)
 }
 
+/// Peers that serve snapshots: (rpc address, full snapshot slot, newest incremental slot)
+pub fn snapshot_peers(cluster_info: &ClusterInfo) -> Vec<(SocketAddr, u64, Option<u64>)> {
+    cluster_info
+        .rpc_peers()
+        .into_iter()
+        .filter_map(|peer| {
+            let rpc = peer.rpc()?;
+            let hashes = cluster_info.get_snapshot_hashes_for_node(peer.pubkey())?;
+            let newest_incremental = hashes.incremental.iter().map(|(slot, _)| *slot).max();
+            Some((rpc, hashes.full.0, newest_incremental))
+        })
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EntrypointError {
     #[error("failed to resolve entrypoint {host}: {source}")]

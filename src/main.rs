@@ -6,7 +6,7 @@ use std::{
 
 use chainsmoker::{
     Keypair, Network, Shred,
-    gossip::{GossipNode, fetch_shred_version, resolve_entrypoints},
+    gossip::{GossipNode, fetch_shred_version, resolve_entrypoints, snapshot_peers},
     output::{OutputPlugin, PluginError, PluginRunner},
     shred::spawn_shred_receiver,
 };
@@ -50,6 +50,21 @@ fn main() -> Result<(), MainError> {
     )?;
     gossip_node.wait_for_peers(MIN_PEERS, DISCOVERY_TIMEOUT)?;
 
+    let cluster_info = Arc::clone(&gossip_node.cluster_info);
+    std::thread::spawn(move || {
+        loop {
+            let mut peers = snapshot_peers(&cluster_info);
+            println!("[Snapshot] {} peers offer snapshots", peers.len());
+            // Newest incremental first; peers without one (None) sort last.
+            peers.sort_unstable_by_key(|&(_, _, incremental)| std::cmp::Reverse(incremental));
+            for (rpc_addr, full, incremental) in peers.iter().take(5) {
+                let incremental = incremental.map_or("-".to_string(), |slot| slot.to_string());
+                println!("[Snapshot]   {rpc_addr} full {full} incr {incremental}");
+            }
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    });
+
     let (shred_tx, shred_rx) = tokio::sync::mpsc::channel(SHRED_CHANNEL_CAPACITY);
     let _receiver_thread = spawn_shred_receiver(tvu_socket, shred_tx)?;
 
@@ -85,13 +100,14 @@ impl OutputPlugin for ConsolePlugin {
         Ok(())
     }
 
-    async fn handle_shred(&mut self, shred: Arc<Shred>) -> Result<(), PluginError> {
-        println!(
-            "[Plugin] Shred: Slot:{} Index:{} Type:{:?}",
-            shred.slot(),
-            shred.index(),
-            shred.shred_type()
-        );
+    async fn handle_shred(&mut self, _shred: Arc<Shred>) -> Result<(), PluginError> {
+        // Per-shred printing is off so the [Snapshot] lines aren't buried.
+        // println!(
+        //     "[Plugin] Shred: Slot:{} Index:{} Type:{:?}",
+        //     shred.slot(),
+        //     shred.index(),
+        //     shred.shred_type()
+        // );
         Ok(())
     }
 
